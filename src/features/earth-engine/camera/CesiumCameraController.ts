@@ -60,7 +60,8 @@ export class CesiumCameraController {
   private readonly zoomController: StableCameraZoom;
   private readonly celestialFrame = new CelestialCameraFrame();
   private celestialLayout = "";
-  private autoRotation = true;
+  private autoRotation = false;
+  private pointerActive = false;
   private objectFocusActive = false;
   private activePreset: CameraPresetId = "earth";
   private lastInteractionAt = Number.NEGATIVE_INFINITY;
@@ -97,18 +98,36 @@ export class CesiumCameraController {
     controller.enableLook = false;
     controller.maximumTiltAngle = Math.PI / 2;
     controller.enableCollisionDetection = true;
-    controller.inertiaSpin = 0.7;
-    controller.inertiaTranslate = 0.65;
-    controller.inertiaZoom = 0.35;
+    // The globe must stop where the pointer lets go. Cesium's default inertia
+    // keeps orbiting after release, which reads as the view drifting away on
+    // its own and makes precise framing impossible.
+    controller.inertiaSpin = 0;
+    controller.inertiaTranslate = 0;
+    controller.inertiaZoom = 0;
     controller.maximumMovementRatio = 0.08;
     controller.minimumZoomDistance = 900;
     controller.maximumZoomDistance = EARTH_MAXIMUM_ZOOM_METERS;
     controller.zoomFactor = 2.5;
 
-    canvas.addEventListener("pointerdown", this.handleManualInput, {
+    canvas.addEventListener("pointerdown", this.handlePointerDown, {
       passive: true,
     });
-    canvas.addEventListener("touchstart", this.handleManualInput, {
+    canvas.addEventListener("pointerup", this.handlePointerUp, {
+      passive: true,
+    });
+    canvas.addEventListener("pointercancel", this.handlePointerUp, {
+      passive: true,
+    });
+    canvas.addEventListener("pointermove", this.handlePointerMove, {
+      passive: true,
+    });
+    canvas.addEventListener("touchstart", this.handlePointerDown, {
+      passive: true,
+    });
+    canvas.addEventListener("touchend", this.handlePointerUp, {
+      passive: true,
+    });
+    canvas.addEventListener("touchmove", this.handlePointerMove, {
       passive: true,
     });
     canvas.addEventListener("wheel", this.handleManualInput, { passive: true });
@@ -292,7 +311,8 @@ export class CesiumCameraController {
   }
 
   isAutoRotating(): boolean {
-    return this.autoRotation && !this.objectFocusActive && !this.reducedMotion && this.activePreset !== "moon" &&
+    return this.autoRotation && !this.pointerActive && !this.zoomController.moving &&
+      !this.objectFocusActive && !this.reducedMotion && this.activePreset !== "moon" &&
       this.activePreset !== "sun" && performance.now() - this.lastInteractionAt >= INTERACTION_PAUSE_MS &&
       this.camera.positionCartographic.height >= MINIMUM_ROTATION_HEIGHT_METERS;
   }
@@ -304,8 +324,13 @@ export class CesiumCameraController {
     this.cancelPendingReturn();
     this.camera.cancelFlight();
     this.defaultEarthState = null;
-    this.canvas.removeEventListener("pointerdown", this.handleManualInput);
-    this.canvas.removeEventListener("touchstart", this.handleManualInput);
+    this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
+    this.canvas.removeEventListener("pointerup", this.handlePointerUp);
+    this.canvas.removeEventListener("pointercancel", this.handlePointerUp);
+    this.canvas.removeEventListener("pointermove", this.handlePointerMove);
+    this.canvas.removeEventListener("touchstart", this.handlePointerDown);
+    this.canvas.removeEventListener("touchend", this.handlePointerUp);
+    this.canvas.removeEventListener("touchmove", this.handlePointerMove);
     this.canvas.removeEventListener("wheel", this.handleManualInput);
     this.canvas.removeEventListener("keydown", this.handleKeyDown);
   }
@@ -325,6 +350,24 @@ export class CesiumCameraController {
     this.camera.cancelFlight();
     this.markInteraction();
     this.scene.requestRender();
+  };
+
+  private readonly handlePointerDown = (): void => {
+    this.pointerActive = true;
+    this.handleManualInput({ type: "pointerdown" } as Event);
+  };
+
+  private readonly handlePointerUp = (): void => {
+    this.pointerActive = false;
+    this.markInteraction();
+    this.scene.requestRender();
+  };
+
+  /** A drag longer than the pause window must not let the globe start turning
+   *  under the pointer; any held-button movement keeps the rotation paused. */
+  private readonly handlePointerMove = (event: Event): void => {
+    if (!this.pointerActive && (event as PointerEvent).buttons === 0) return;
+    this.markInteraction();
   };
 
   zoom(direction: "in" | "out"): void {

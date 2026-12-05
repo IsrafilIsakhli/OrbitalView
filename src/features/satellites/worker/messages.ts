@@ -12,7 +12,7 @@ export type OrbitWorkerRequest =
   | { type: "preview"; index: number | null }
   | { type: "showcase"; indices: number[]; sampleCount?: number }
   | { type: "set-active"; active: boolean }
-  | { type: "set-time-lens"; state: OrbitWorkerTimeLensState | null; revision?: number }
+  | { type: "set-time-lens"; state: OrbitWorkerTimeLensState | null; revision?: number; anchorRealUnixMs?: number }
   | { type: "dispose" };
 
 export type OrbitWorkerResponse = { revision?: number } & (

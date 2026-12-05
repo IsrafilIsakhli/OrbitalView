@@ -88,7 +88,9 @@ async function handleRequest(request: OrbitWorkerRequest): Promise<void> {
       lastSelectedTimestamp = Number.NEGATIVE_INFINITY;
       lastOrbitAt = 0;
       timeLensState = normalizeTimeLensState(request.state);
-      timeLensAnchorRealMs = Date.now();
+      timeLensAnchorRealMs = Number.isFinite(request.anchorRealUnixMs)
+        ? request.anchorRealUnixMs!
+        : Date.now();
       if (frameTimer !== null) {
         self.clearTimeout(frameTimer);
         frameTimer = null;

@@ -8,7 +8,7 @@ export function useActiveSatelliteCatalog(options?: { enabled?: boolean }) {
   return useQuery({
     enabled: options?.enabled ?? true,
     gcTime: 3 * TWO_HOURS_MS,
-    queryFn: fetchActiveSatelliteCatalog,
+    queryFn: ({ signal }) => fetchActiveSatelliteCatalog(signal),
     queryKey: ["satellites", "celestrak", "active"],
     retry: 1,
     staleTime: TWO_HOURS_MS,

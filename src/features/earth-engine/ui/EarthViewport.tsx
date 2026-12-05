@@ -185,7 +185,7 @@ export function EarthViewport({
 
     setSnapshot({
       ...initialEarthEngineSnapshot,
-      autoRotation: !engineOptions.reduceMotion,
+      autoRotation: false,
       phase: "initializing",
       quality: engineOptions.qualityCap,
     });
@@ -445,7 +445,7 @@ export function EarthViewport({
   }, []);
 
   useEffect(() => {
-    if (!active || !requestedTimeLens || snapshot.phase !== "ready") return;
+    if (!active || !requestedTimeLens || (snapshot.phase !== "ready" && snapshot.phase !== "degraded")) return;
     const timer = window.setTimeout(() => {
       const now = Date.now();
       const requestedTimestamp = requestedTimeLens.timestampUnixMs;
@@ -498,7 +498,7 @@ export function EarthViewport({
       playing,
       rate: snapshot.timeLensRate,
       timestampUnixMs: clampTimeLensTimestamp(
-        Date.parse(snapshot.utcIso),
+        engineRef.current?.getTimeUnixMs() ?? Date.parse(snapshot.utcIso),
         timeLensWindowStartUnixMs,
       ),
     });
@@ -509,7 +509,7 @@ export function EarthViewport({
       playing: snapshot.timeLensPlaying,
       rate,
       timestampUnixMs: clampTimeLensTimestamp(
-        Date.parse(snapshot.utcIso),
+        engineRef.current?.getTimeUnixMs() ?? Date.parse(snapshot.utcIso),
         timeLensWindowStartUnixMs,
       ),
     });
@@ -880,6 +880,7 @@ export function EarthViewport({
 
           {selectedSatellite && (
             <SatelliteInfoPanel
+              catalogStale={satelliteCatalogQuery.data?.stale ?? false}
               fetchedAt={satelliteCatalogQuery.data?.fetchedAt ?? null}
               followActive={satelliteSnapshot.followSelected}
               groundTrackVisible={satelliteSnapshot.groundTrackVisible}
@@ -894,6 +895,7 @@ export function EarthViewport({
               satellite={selectedSatellite}
               source={satelliteCatalogQuery.data?.source ?? null}
               telemetry={satelliteSnapshot.selectedTelemetry}
+              timeLensActive={snapshot.timeLensActive}
             />
           )}
           {selectedLaunch && selectedLaunchSite && !selectedSatellite && (

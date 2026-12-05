@@ -134,13 +134,17 @@ export class CesiumEarthEngine implements EarthEngine {
     this.reducedMotion = options.reduceMotion;
     this.snapshot = {
       ...initialEarthEngineSnapshot,
-      autoRotation: !options.reduceMotion,
+      autoRotation: false,
       phase: "idle",
       quality: options.qualityCap,
     };
   }
 
   getSnapshot = (): EarthEngineSnapshot => this.snapshot;
+
+  getTimeUnixMs = (): number => this.widget
+    ? JulianDate.toDate(this.widget.clock.currentTime).getTime()
+    : Date.parse(this.snapshot.utcIso);
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -208,9 +212,11 @@ export class CesiumEarthEngine implements EarthEngine {
         this.handlePresetChanged,
       );
       this.cameraController.setReducedMotion(this.reducedMotion);
-      this.cameraController.setAutoRotation(!this.reducedMotion);
+      this.cameraController.setAutoRotation(false);
 
-      this.cloudLayer = new ScientificCloudLayer(initialQuality);
+      this.cloudLayer = new ScientificCloudLayer(initialQuality, (cloudCount) => {
+        this.update({ cloudCount });
+      });
       this.layerRegistry = new EarthLayerRegistry({
         cameraController: this.cameraController,
         clock: this.widget.clock,
@@ -241,7 +247,7 @@ export class CesiumEarthEngine implements EarthEngine {
 
       this.readyAt = performance.now();
       this.update({
-        autoRotation: !this.reducedMotion,
+        autoRotation: false,
         cloudCount: this.cloudLayer.getCount(),
         gpu,
         imagery: "loading",
@@ -367,8 +373,6 @@ export class CesiumEarthEngine implements EarthEngine {
     if (state === null) {
       this.timeLensState = null;
       clock.clockStep = ClockStep.SYSTEM_CLOCK;
-      clock.multiplier = 1;
-      clock.currentTime = JulianDate.fromDate(new Date());
       clock.shouldAnimate = this.active;
       this.update({
         timeLensActive: false,
@@ -389,6 +393,8 @@ export class CesiumEarthEngine implements EarthEngine {
         : Date.now(),
     };
     this.timeLensState = normalized;
+    clock.shouldAnimate = false;
+    clock.tick();
     clock.clockStep = ClockStep.SYSTEM_CLOCK_MULTIPLIER;
     clock.multiplier = normalized.playing ? normalized.rate : 0;
     clock.currentTime = JulianDate.fromDate(new Date(normalized.timestampUnixMs));

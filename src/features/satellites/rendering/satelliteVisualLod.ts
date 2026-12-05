@@ -115,7 +115,10 @@ function selectRepresentatives(
   focusedCategory: SatelliteCategory | null,
 ): number[] {
   if (limit <= 0 || candidates.length === 0) return [];
-  const sorted = [...candidates].sort((left, right) => {
+  const sorted = candidates.map((candidate) => ({
+    ...candidate,
+    representativeKey: representativeKey(candidate.satellite),
+  })).sort((left, right) => {
     const focusDelta = focusedCategory
       ? Number(right.satellite.category === focusedCategory) -
         Number(left.satellite.category === focusedCategory)
@@ -125,8 +128,7 @@ function selectRepresentatives(
       SEMANTIC_PRIORITY[left.satellite.category] -
       SEMANTIC_PRIORITY[right.satellite.category];
     if (priorityDelta !== 0) return priorityDelta;
-    return representativeKey(left.satellite) - representativeKey(right.satellite) ||
-      left.index - right.index;
+    return left.representativeKey - right.representativeKey || left.index - right.index;
   });
   const buckets = new Map<string, typeof sorted>();
   for (const candidate of sorted) {

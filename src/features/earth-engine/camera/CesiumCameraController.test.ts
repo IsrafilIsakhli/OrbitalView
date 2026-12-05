@@ -103,13 +103,39 @@ describe("Earth camera composition", () => {
 });
 
 describe("Default Earth camera lifecycle", () => {
+  it("stays still until cinematic rotation is explicitly enabled", () => {
+    const { controller } = createController();
+    const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000_000);
+    controller.flyTo("earth", true);
+    now.mockReturnValue(1_000_060_000);
+    expect(controller.isAutoRotating()).toBe(false);
+    now.mockRestore(); controller.dispose();
+  });
   it("never resumes automatic rotation while an object owns the camera", () => {
     const { controller } = createController();
+    controller.setAutoRotation(true);
     controller.beginObjectFocus();
     const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000_000);
     expect(controller.isAutoRotating()).toBe(false);
     controller.flyTo("earth", true);
     now.mockReturnValue(1_000_020_000);
+    expect(controller.isAutoRotating()).toBe(true);
+    now.mockRestore(); controller.dispose();
+  });
+  it("keeps the globe still while a drag is held", () => {
+    const { addEventListener, controller } = createController();
+    controller.setAutoRotation(true);
+    const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000_000);
+    controller.flyTo("earth", true);
+    const handler = (type: string) =>
+      addEventListener.mock.calls.find(([eventType]) => eventType === type)?.[1] as EventListener;
+
+    handler("pointerdown")(new Event("pointerdown"));
+    now.mockReturnValue(1_000_030_000);
+    expect(controller.isAutoRotating()).toBe(false);
+
+    handler("pointerup")(new Event("pointerup"));
+    now.mockReturnValue(1_000_045_000);
     expect(controller.isAutoRotating()).toBe(true);
     now.mockRestore(); controller.dispose();
   });

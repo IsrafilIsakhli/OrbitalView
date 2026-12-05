@@ -47,24 +47,35 @@ export class ScientificCloudLayer implements EarthEngineLayer {
   private visible = true;
   private shellEnabled = true;
 
-  constructor(initialQuality: GraphicsQuality) {
+  constructor(
+    initialQuality: GraphicsQuality,
+    private readonly onCountChange?: (count: number) => void,
+  ) {
     this.quality = initialQuality;
   }
 
-  async mount(context: EarthLayerContext): Promise<void> {
+  mount(context: EarthLayerContext): void {
     if (this.context) return;
     this.context = context;
-    this.generation += 1;
+    const generation = ++this.generation;
     this.shellSupported = context.scene.canvas.getContext("webgl2") !== null;
-    const provider = await SingleTileImageryProvider.fromUrl(
-      NASA_GEOS5_CLOUDS_URL,
-      {
-        credit: "NASA/GSFC Scientific Visualization Studio — GEOS-5",
-        rectangle: Rectangle.MAX_VALUE,
-      },
-    ).catch(() => null);
-    if (!provider) return; // Optional imagery must never prevent Earth startup.
-    if (this.context !== context) return;
+    void this.loadImagery(context, generation);
+  }
+
+  private async loadImagery(context: EarthLayerContext, generation: number): Promise<void> {
+    let provider: SingleTileImageryProvider;
+    try {
+      provider = await SingleTileImageryProvider.fromUrl(
+        NASA_GEOS5_CLOUDS_URL,
+        {
+          credit: "NASA/GSFC Scientific Visualization Studio — GEOS-5",
+          rectangle: Rectangle.MAX_VALUE,
+        },
+      );
+    } catch {
+      return; // Optional imagery must never prevent Earth startup.
+    }
+    if (this.context !== context || this.generation !== generation) return;
     this.layer = new ImageryLayer(provider, {
       brightness: 1.02,
       contrast: 1.05,
@@ -75,6 +86,7 @@ export class ScientificCloudLayer implements EarthEngineLayer {
     this.removeLayerAddedListener = context.scene.imageryLayers.layerAdded.addEventListener(this.ensureLayerOrder);
     this.removeLayerMovedListener = context.scene.imageryLayers.layerMoved.addEventListener(this.ensureLayerOrder);
     this.applyVisualState();
+    this.onCountChange?.(this.getCount());
   }
 
   private async createShell(): Promise<void> {

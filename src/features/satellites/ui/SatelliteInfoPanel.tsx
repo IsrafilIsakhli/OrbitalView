@@ -29,9 +29,11 @@ import { openExternalUrl } from "@/shared/security/externalUrl";
 import { satelliteMediaAssetUrl } from "../api/satelliteMedia";
 import { useSatelliteObjectMedia } from "../api/useSatelliteObjectMedia";
 import type { SatelliteCategory, SatelliteRecord } from "../domain/satellite";
+import { classifyOrbitalRegime } from "../domain/orbitalRegime";
 import type { SatelliteTelemetry } from "../rendering/CesiumSatelliteLayer";
 
 interface SatelliteInfoPanelProps {
+  catalogStale: boolean;
   fetchedAt: string | null;
   followActive: boolean;
   groundTrackVisible: boolean;
@@ -46,9 +48,11 @@ interface SatelliteInfoPanelProps {
   satellite: SatelliteRecord;
   source: string | null;
   telemetry: SatelliteTelemetry | null;
+  timeLensActive: boolean;
 }
 
 export function SatelliteInfoPanel({
+  catalogStale,
   fetchedAt,
   followActive,
   groundTrackVisible,
@@ -63,6 +67,7 @@ export function SatelliteInfoPanel({
   satellite,
   source,
   telemetry,
+  timeLensActive,
 }: SatelliteInfoPanelProps) {
   const { i18n, t } = useTranslation(["satellites", "orbitalAnalysis"]);
   const locale = i18n.resolvedLanguage ?? "en";
@@ -76,6 +81,13 @@ export function SatelliteInfoPanel({
   const number = (value: number, maximumFractionDigits = 2) =>
     formatNumber(value, locale, { maximumFractionDigits });
 
+  const classification = classifyOrbitalRegime(satellite);
+  const regime = [
+    t(`regime.${classification.regime}`),
+    classification.polar ? t("regime.polar") : null,
+    classification.molniyaCandidate ? t("regime.molniyaCandidate") : null,
+  ].filter(Boolean).join(" · ");
+  const epochAgeDays = (Date.now() - Date.parse(satellite.epoch)) / 86_400_000;
   const imageAvailable = media?.state === "available"
     && media.cachedPath
     && media.cachedPath !== brokenImagePath;
@@ -150,8 +162,8 @@ export function SatelliteInfoPanel({
 
       <div className="satellite-live-strip">
         <span aria-hidden />
-        <strong>{t("details.livePosition")}</strong>
-        <small>{telemetry ? t("details.updatedNow") : t("details.calculating")}</small>
+        <strong>{t(timeLensActive ? "details.forecast" : "details.estimate")}</strong>
+        <small>{telemetry ? formatTimestamp(telemetry.timestampIso, locale, timeDisplay) : t("details.calculating")}</small>
       </div>
 
       <div className="object-inspector-actions">
@@ -173,6 +185,7 @@ export function SatelliteInfoPanel({
       </div>
 
       <InspectorSection title={t("sections.liveTelemetry")}>
+        <p className="satellite-category-provenance">{t("details.propagationNote")}</p>
         <dl className="satellite-info__metrics">
           <Metric label={t("fields.altitude")} value={telemetry ? formatDistanceFromKm(telemetry.altitudeKm, units, locale, 2) : "—"} />
           <Metric label={t("fields.velocity")} value={telemetry ? formatOrbitalSpeed(telemetry.velocityKmPerSecond, units, locale) : "—"} />
@@ -182,14 +195,20 @@ export function SatelliteInfoPanel({
       </InspectorSection>
 
       <InspectorSection title={t("sections.orbit")}>
+        <p className="satellite-category-provenance">{t("details.regimeNote")}</p>
         <dl className="satellite-info__details satellite-info__details--orbit">
+          <DetailRow label={t("fields.regime")} value={regime} />
           <DetailRow label={t("fields.inclination")} value={t("units.degrees", { value: number(satellite.inclinationDegrees) })} />
           <DetailRow label={t("fields.period")} value={t("units.minutes", { value: number(satellite.periodMinutes) })} />
           {satellite.perigeeKm !== null && <DetailRow label={t("fields.perigee")} value={formatDistanceFromKm(satellite.perigeeKm, units, locale)} />}
           {satellite.apogeeKm !== null && <DetailRow label={t("fields.apogee")} value={formatDistanceFromKm(satellite.apogeeKm, units, locale)} />}
           <DetailRow label={t("fields.eccentricity")} value={number(satellite.eccentricity, 6)} />
           <DetailRow label={t("fields.meanMotion")} value={number(satellite.meanMotionRevolutionsPerDay, 5)} />
+          <DetailRow label={t("fields.raan")} value={t("units.degrees", { value: number(satellite.rightAscensionDegrees) })} />
+          <DetailRow label={t("fields.argumentPerigee")} value={t("units.degrees", { value: number(satellite.argumentOfPerigeeDegrees) })} />
+          <DetailRow label={t("fields.meanAnomaly")} value={t("units.degrees", { value: number(satellite.meanAnomalyDegrees) })} />
           <DetailRow label={t("fields.epoch")} value={formatTimestamp(satellite.epoch, locale, timeDisplay)} />
+          <DetailRow label={t("fields.epochAge")} value={Number.isFinite(epochAgeDays) && epochAgeDays >= 0 ? t("units.days", { value: number(epochAgeDays, 1) }) : "—"} />
         </dl>
       </InspectorSection>
 
@@ -209,7 +228,7 @@ export function SatelliteInfoPanel({
 
       <footer>
         <strong>{source ?? t("details.source")}</strong>
-        {fetchedAt && <span>{formatTimestamp(fetchedAt, locale, timeDisplay)}</span>}
+        {fetchedAt && <span>{t(catalogStale ? "details.cached" : "details.fresh", { time: formatTimestamp(fetchedAt, locale, timeDisplay) })}</span>}
       </footer>
     </ObjectInspector>
   );

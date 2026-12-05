@@ -90,6 +90,7 @@ export interface EarthEngine {
   flyTo: (preset: CameraPresetId) => void;
   zoom: (direction: "in" | "out") => void;
   getSnapshot: () => EarthEngineSnapshot;
+  getTimeUnixMs: () => number;
   initialize: () => Promise<void>;
   registerLayer: (layer: EarthEngineLayer) => Promise<() => void>;
   returnToDefaultEarth: () => boolean;
@@ -113,7 +114,7 @@ export interface EarthEngine {
 
 export const initialEarthEngineSnapshot: EarthEngineSnapshot = {
   activePreset: "earth",
-  autoRotation: true,
+  autoRotation: false,
   cloudCount: 0,
   cloudsVisible: true,
   errorDetail: null,

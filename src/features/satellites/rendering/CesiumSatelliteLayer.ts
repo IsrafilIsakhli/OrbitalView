@@ -12,7 +12,9 @@ import {
   HorizontalOrigin,
   LabelCollection,
   LabelStyle,
+  JulianDate,
   Material,
+  Matrix3,
   Matrix4,
   NearFarScalar,
   Occluder,
@@ -29,6 +31,7 @@ import {
 import type { EarthEngineLayer, EarthLayerContext } from "@/features/earth-engine/contracts/layers";
 import { qualityProfiles } from "@/features/earth-engine/quality/qualityProfiles";
 import { WorkerActivityGate } from "./WorkerActivityGate";
+import { orbitReferenceRotation, splitOrbitPositions } from "./orbitGeometry";
 import { FollowCameraFrame } from "@/features/earth-engine/camera/FollowCameraFrame";
 import type { GraphicsQuality } from "@/features/settings/model/preferences";
 
@@ -47,6 +50,7 @@ import {
   resolveVisualTier,
   selectSatellitePresentation,
   type SatellitePresentationMode,
+  type SatellitePresentationSelection,
   type SatelliteVisualTier,
 } from "./satelliteVisualLod";
 
@@ -153,6 +157,8 @@ interface SatellitePickId {
 
 const HOVER_PICK_INTERVAL_MS = 90;
 const HOVER_AFTER_CAMERA_SETTLE_MS = 150;
+const SIGNAL_BATCH_LIMIT = 750;
+const SIGNAL_BATCH_BUDGET_MS = 5;
 
 export class CesiumSatelliteLayer implements EarthEngineLayer {
   readonly id = "live-satellites";
@@ -173,10 +179,17 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
   private latestTelemetry: Float64Array | null = null;
   private readonly listeners = new Set<() => void>();
   private orbitLines: PolylineCollection | null = null;
+  private orbitReferenceUnixMs: number | null = null;
+  private previewReferenceUnixMs: number | null = null;
+  private showcaseReferenceUnixMs: number | null = null;
+  private readonly rotationScratch = new Matrix3();
   private points: PointPrimitiveCollection | null = null;
   private quality: GraphicsQuality = "balanced";
   private renderedIndices: number[] = [];
   private renderedPoints: PointPrimitive[] = [];
+  private signalBuildFrame: number | null = null;
+  private signalBuildGeneration = 0;
+  private buildingSignals = false;
   private semanticIndices: number[] = [];
   private semanticPoints: PointPrimitiveCollection | null = null;
   private semanticPrimitives: PointPrimitive[] = [];
@@ -201,6 +214,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
     this.worker?.postMessage({ active, type: "set-active" } satisfies OrbitWorkerRequest);
   });
   private timeLensState: OrbitWorkerTimeLensState | null = null;
+  private timeLensAnchorRealUnixMs = 0;
   private lastHoverAt = 0;
   private lastCameraChangeAt = Number.NEGATIVE_INFINITY;
   private cameraInMotion = false;
@@ -272,6 +286,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
   }
 
   setCatalog(catalog: readonly SatelliteRecord[]): void {
+    if (catalog === this.catalog) return;
     this.selectedTimestampUnixMs = Number.NEGATIVE_INFINITY;
     this.selectedTimestampIso = null;
     const previouslySelectedId = this.snapshot.selectedId;
@@ -455,7 +470,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
 
   setVisible(visible: boolean): void {
     this.visible = visible;
-    if (this.points) this.points.show = visible;
+    if (this.points) this.points.show = visible && !this.buildingSignals;
     if (this.semanticPoints) this.semanticPoints.show = visible;
     if (this.hoverPoints) this.hoverPoints.show = visible;
     if (this.labels) this.labels.show = visible;
@@ -483,8 +498,9 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
     this.selectedTimestampUnixMs = Number.NEGATIVE_INFINITY;
     this.selectedTimestampIso = null;
     this.timeLensState = state;
+    this.timeLensAnchorRealUnixMs = Date.now();
     this.clearHover();
-    this.worker?.postMessage({ state, revision: this.propagationRevision, type: "set-time-lens" } satisfies OrbitWorkerRequest);
+    this.worker?.postMessage({ state, anchorRealUnixMs: this.timeLensAnchorRealUnixMs, revision: this.propagationRevision, type: "set-time-lens" } satisfies OrbitWorkerRequest);
     this.requestShowcaseOrbits();
   }
 
@@ -500,6 +516,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
   }
 
   unmount(): void {
+    this.cancelSignalBuild();
     this.setFollowSelected(false);
     this.clearHover();
     this.stopWorker();
@@ -550,49 +567,74 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
 
   private rebuildSignals(): void {
     if (!this.points) return;
+    this.cancelSignalBuild();
     this.points.removeAll();
+    this.points.show = false;
+    this.renderedIndices = [];
+    this.renderedPoints = [];
     const presentation = selectSatellitePresentation(
       this.catalog,
       this.quality,
       ALL_CATEGORIES_VISIBLE,
       null,
     );
-    this.renderedIndices = presentation.signalIndices;
-    this.renderedPoints = this.renderedIndices.map((catalogIndex) => {
-      const satellite = this.catalog[catalogIndex];
-      const category = satellite?.category ?? "other";
-      return this.points!.add({
-        color: CATEGORY_COLORS[category].withAlpha(signalAlpha(category, null)),
-        distanceDisplayCondition: new DistanceDisplayCondition(
-          0,
-          maximumDisplayDistance(category),
-        ),
-        id: {
-          kind: "satellite",
-          satelliteId: satellite?.id ?? "",
-        } satisfies SatellitePickId,
-        outlineWidth: 0,
-        pixelSize: signalSize(category),
-        position: Cartesian3.ZERO,
-        scaleByDistance: new NearFarScalar(400_000, 1.4, 40_000_000, 0.58),
-        show: false,
-        translucencyByDistance: new NearFarScalar(400_000, 0.95, 40_000_000, 0.22),
-      });
-    });
-    this.points.show = this.visible;
-    this.update({
-      renderedCount: this.renderedPoints.length,
-      signalCount: this.renderedPoints.length,
-    });
-    this.refreshSemanticPresentation();
-    this.updatePresentationStyles();
+    const allVisible = Object.values(this.snapshot.categoryVisibility).every(Boolean);
+    this.refreshSemanticPresentation(allVisible && !this.snapshot.focusedCategory ? presentation : undefined);
     if (this.latestPositions && this.latestErrors) this.applyFrame();
+    this.update({ renderedCount: 0, signalCount: 0 });
     this.updateRenderTelemetry();
+    const generation = this.signalBuildGeneration;
+    let next = 0;
+    this.buildingSignals = true;
+    const build = () => {
+      this.signalBuildFrame = null;
+      if (generation !== this.signalBuildGeneration || !this.points) return;
+      const deadline = performance.now() + SIGNAL_BATCH_BUDGET_MS;
+      let built = 0;
+      while (next < presentation.signalIndices.length && built < SIGNAL_BATCH_LIMIT &&
+        (built === 0 || performance.now() < deadline)) {
+        const catalogIndex = presentation.signalIndices[next++]!;
+        const satellite = this.catalog[catalogIndex]!;
+        const category = satellite.category;
+        const point = this.points.add({
+          color: CATEGORY_COLORS[category].withAlpha(signalAlpha(category, this.snapshot.focusedCategory)),
+          distanceDisplayCondition: new DistanceDisplayCondition(0, maximumDisplayDistance(category)),
+          id: { kind: "satellite", satelliteId: satellite.id } satisfies SatellitePickId,
+          outlineWidth: 0,
+          pixelSize: signalSize(category),
+          position: Cartesian3.ZERO,
+          scaleByDistance: new NearFarScalar(400_000, 1.4, 40_000_000, 0.58),
+          show: false,
+          translucencyByDistance: new NearFarScalar(400_000, 0.95, 40_000_000, 0.22),
+        });
+        this.renderedIndices.push(catalogIndex);
+        this.renderedPoints.push(point);
+        this.applyPositionToPoint(catalogIndex, point, true);
+        built += 1;
+      }
+      if (next < presentation.signalIndices.length) {
+        this.signalBuildFrame = requestAnimationFrame(build);
+        return;
+      }
+      this.buildingSignals = false;
+      this.points.show = this.visible;
+      this.update({ renderedCount: this.renderedPoints.length, signalCount: this.renderedPoints.length });
+      this.updateRenderTelemetry();
+      this.context?.requestRender();
+    };
+    this.signalBuildFrame = requestAnimationFrame(build);
   }
 
-  private refreshSemanticPresentation(): void {
+  private cancelSignalBuild(): void {
+    this.signalBuildGeneration += 1;
+    if (this.signalBuildFrame !== null) cancelAnimationFrame(this.signalBuildFrame);
+    this.signalBuildFrame = null;
+    this.buildingSignals = false;
+  }
+
+  private refreshSemanticPresentation(existing?: SatellitePresentationSelection): void {
     if (!this.semanticPoints || !this.symbols) return;
-    const presentation = selectSatellitePresentation(
+    const presentation = existing ?? selectSatellitePresentation(
       this.catalog,
       this.quality,
       this.snapshot.categoryVisibility,
@@ -684,7 +726,11 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
       type: "set-active",
     } satisfies OrbitWorkerRequest);
     worker.postMessage({
-      state: this.timeLensState,
+      state: this.timeLensState ? {
+        ...this.timeLensState,
+        timestampUnixMs: JulianDate.toDate(this.context.clock.currentTime).getTime(),
+      } : null,
+      anchorRealUnixMs: Date.now(),
       revision: this.propagationRevision,
       type: "set-time-lens",
     } satisfies OrbitWorkerRequest);
@@ -728,7 +774,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
       return;
     }
     if (message.type === "preview-orbit") {
-      this.applyPreviewOrbit(message.index, message.orbitPositionsMeters);
+      this.applyPreviewOrbit(message.index, message.orbitPositionsMeters, message.referenceTimestampUnixMs);
       return;
     }
     if (message.type === "orbit") {
@@ -736,6 +782,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
         message.index,
         message.orbitPositionsMeters,
         message.groundTrackPositionsMeters,
+        message.referenceTimestampUnixMs,
       );
       return;
     }
@@ -759,6 +806,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
       status: "ready",
       validCount: message.validCount,
     });
+    this.updateOrbitReferenceFrames();
     this.applyFrame();
   }
 
@@ -768,6 +816,7 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
       || message.timestampUnixMs < this.selectedTimestampUnixMs) return;
     this.selectedTimestampUnixMs = message.timestampUnixMs;
     this.selectedTimestampIso = new Date(message.timestampUnixMs).toISOString();
+    this.updateOrbitReferenceFrames();
     if (!message.positionMeters || !message.positionMeters.every(Number.isFinite)) {
       this.latestErrors[message.index] = 1;
       this.setFollowSelected(false);
@@ -1022,28 +1071,34 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
     index: number,
     orbitCoordinates: Float64Array,
     groundTrackCoordinates: Float64Array,
+    referenceTimestampUnixMs: number,
   ): void {
     const selectedId = this.snapshot.selectedId;
     if (!selectedId || this.catalog[index]?.id !== selectedId || !this.orbitLines) return;
-    const positions = cartesianPositions(orbitCoordinates);
-    const groundPositions = cartesianPositions(groundTrackCoordinates);
+    const segments = splitOrbitPositions(orbitCoordinates);
+    const groundSegments = splitOrbitPositions(groundTrackCoordinates);
     this.orbitLines.removeAll();
     this.trailLines?.removeAll();
     this.directionLines?.removeAll();
     this.removeGroundTrack();
-    if (positions.length > 1) {
-      const satellite = this.catalog[index];
-      const color = CATEGORY_COLORS[satellite?.category ?? "other"];
+    this.orbitReferenceUnixMs = referenceTimestampUnixMs;
+    const color = CATEGORY_COLORS[this.catalog[index]?.category ?? "other"];
+    for (const segment of segments) {
       this.orbitLines.add({
         material: Material.fromType("PolylineGlow", {
           color: color.withAlpha(0.82),
           glowPower: 0.16,
         }),
-        positions,
+        positions: segment.positions,
         width: 1.35,
       });
-      const center = Math.floor(positions.length / 2);
-      const trailPositions = positions.slice(Math.max(0, center - 24), center + 1);
+    }
+    const center = Math.floor(orbitCoordinates.length / 6);
+    const centerSegment = segments.find((segment) => center >= segment.firstSampleIndex &&
+      center < segment.firstSampleIndex + segment.positions.length);
+    if (centerSegment) {
+      const centerOffset = center - centerSegment.firstSampleIndex;
+      const trailPositions = centerSegment.positions.slice(Math.max(0, centerOffset - 24), centerOffset + 1);
       if (trailPositions.length > 1 && this.trailLines) {
         this.trailLines.add({
           material: Material.fromType("Color", { color: color.withAlpha(0.46) }),
@@ -1051,25 +1106,24 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
           width: 2.15,
         });
       }
-      const directionPositions = positions.slice(center, Math.min(positions.length, center + 6));
+      const directionPositions = centerSegment.positions.slice(centerOffset, centerOffset + 6);
       if (directionPositions.length > 1 && this.directionLines) {
         this.directionLines.add({
-          material: Material.fromType("PolylineArrow", {
-            color: Color.WHITE.withAlpha(0.74),
-          }),
+          material: Material.fromType("PolylineArrow", { color: Color.WHITE.withAlpha(0.74) }),
           positions: directionPositions,
           width: 4.2,
         });
       }
-      if (groundPositions.length > 1) this.createGroundTrack(groundPositions);
     }
+    if (groundSegments.length > 0) this.createGroundTrack(groundSegments.map((segment) => segment.positions));
+    this.updateOrbitReferenceFrames();
     this.orbitLines.show = this.visible && this.snapshot.orbitVisible;
     if (this.trailLines) this.trailLines.show = this.visible && this.snapshot.orbitVisible;
     if (this.directionLines) this.directionLines.show = this.visible && this.snapshot.orbitVisible;
     this.context?.requestRender();
   }
 
-  private createGroundTrack(positions: Cartesian3[]): void {
+  private createGroundTrack(segments: Cartesian3[][]): void {
     if (!this.context) return;
     this.groundTrackPrimitive = new GroundPolylinePrimitive({
       allowPicking: false,
@@ -1079,13 +1133,13 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
           dashLength: 20,
         }),
       }),
-      geometryInstances: new GeometryInstance({
+      geometryInstances: segments.map((positions) => new GeometryInstance({
         geometry: new GroundPolylineGeometry({
           granularity: 20_000,
           positions,
           width: 1.2,
         }),
-      }),
+      })),
       show: this.visible && this.snapshot.groundTrackVisible,
     });
     this.context.scene.groundPrimitives.add(this.groundTrackPrimitive);
@@ -1128,47 +1182,74 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
   ): void {
     if (!this.showcaseLines) return;
     this.showcaseLines.removeAll();
+    this.showcaseReferenceUnixMs = null;
     let rendered = 0;
     for (const orbit of orbits) {
       const satellite = this.catalog[orbit.index];
       if (!satellite || !this.snapshot.categoryVisibility[satellite.category]) continue;
-      const positions = cartesianPositions(orbit.orbitPositionsMeters);
-      if (positions.length < 2) continue;
+      const segments = splitOrbitPositions(orbit.orbitPositionsMeters);
+      if (segments.length === 0) continue;
+      this.showcaseReferenceUnixMs ??= orbit.referenceTimestampUnixMs;
+      const rotation = Matrix3.fromRotationZ(
+        orbitReferenceRotation(orbit.referenceTimestampUnixMs, this.showcaseReferenceUnixMs),
+        this.rotationScratch,
+      );
       const color = CATEGORY_COLORS[satellite.category];
-      this.showcaseLines.add({
-        material: Material.fromType("Color", {
-          color: color.withAlpha(satellite.category === "station" ? 0.34 : 0.18),
-        }),
-        positions,
-        width: satellite.category === "station" ? 1.1 : 0.85,
-      });
+      for (const segment of segments) {
+        for (const position of segment.positions) Matrix3.multiplyByVector(rotation, position, position);
+        this.showcaseLines.add({
+          material: Material.fromType("Color", {
+            color: color.withAlpha(satellite.category === "station" ? 0.34 : 0.18),
+          }),
+          positions: segment.positions,
+          width: satellite.category === "station" ? 1.1 : 0.85,
+        });
+      }
       rendered += 1;
     }
+    this.updateOrbitReferenceFrames();
     this.showcaseLines.show = this.visible && this.snapshot.orbitVisible && this.snapshot.selectedId === null;
     this.update({ showcaseOrbitCount: rendered });
     this.updateRenderTelemetry();
     this.context?.requestRender();
   }
 
-  private applyPreviewOrbit(index: number, coordinates: Float64Array): void {
+  private applyPreviewOrbit(index: number, coordinates: Float64Array, referenceTimestampUnixMs: number): void {
     const hoveredId = this.snapshot.hoveredId;
     const satellite = this.catalog[index];
     if (!hoveredId || satellite?.id !== hoveredId || this.snapshot.selectedId || !this.hoverOrbitLines) {
       return;
     }
-    const positions = cartesianPositions(coordinates);
+    const segments = splitOrbitPositions(coordinates);
     this.hoverOrbitLines.removeAll();
-    if (positions.length > 1) {
+    this.previewReferenceUnixMs = referenceTimestampUnixMs;
+    for (const segment of segments) {
       this.hoverOrbitLines.add({
         material: Material.fromType("Color", {
           color: CATEGORY_COLORS[satellite.category].withAlpha(0.55),
         }),
-        positions,
+        positions: segment.positions,
         width: 1.6,
       });
     }
+    this.updateOrbitReferenceFrames();
     this.hoverOrbitLines.show = this.visible && this.snapshot.orbitVisible;
     this.context?.requestRender();
+  }
+
+  private updateOrbitReferenceFrames(): void {
+    const bulkTime = this.snapshot.lastUpdatedAt ? Date.parse(this.snapshot.lastUpdatedAt) : Number.NaN;
+    const selectedTime = Number.isFinite(this.selectedTimestampUnixMs) ? this.selectedTimestampUnixMs : bulkTime;
+    const rotate = (collection: PolylineCollection | null, reference: number | null, target: number) => {
+      if (!collection || reference === null || !Number.isFinite(target)) return;
+      Matrix3.fromRotationZ(orbitReferenceRotation(reference, target), this.rotationScratch);
+      Matrix4.fromRotationTranslation(this.rotationScratch, Cartesian3.ZERO, collection.modelMatrix);
+    };
+    rotate(this.orbitLines, this.orbitReferenceUnixMs, selectedTime);
+    rotate(this.trailLines, this.orbitReferenceUnixMs, selectedTime);
+    rotate(this.directionLines, this.orbitReferenceUnixMs, selectedTime);
+    rotate(this.hoverOrbitLines, this.previewReferenceUnixMs, bulkTime);
+    rotate(this.showcaseLines, this.showcaseReferenceUnixMs, bulkTime);
   }
 
   private handlePick(position: Cartesian2): void {
@@ -1309,19 +1390,6 @@ export class CesiumSatelliteLayer implements EarthEngineLayer {
       this.update({ primitiveCount });
     }
   }
-}
-
-function cartesianPositions(coordinates: Float64Array): Cartesian3[] {
-  const positions: Cartesian3[] = [];
-  for (let offset = 0; offset < coordinates.length; offset += 3) {
-    const x = coordinates[offset];
-    const y = coordinates[offset + 1];
-    const z = coordinates[offset + 2];
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-      positions.push(Cartesian3.fromElements(x!, y!, z!));
-    }
-  }
-  return positions;
 }
 
 function isSatellitePickId(value: unknown): value is SatellitePickId {
